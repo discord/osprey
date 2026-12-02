@@ -47,6 +47,9 @@ impl proto::etcd_watcherd_service_server::EtcdWatcherdService for EtcdWatcherdSe
             .map_err(|e| Status::internal(format!("etcd watcher error: {:?}", e)))?;
 
         let mut events = watch_handle.events();
+        // The loop never ends; the unit tail keeps the stream's future typed as `()`, which
+        // `!` no longer falls back to.
+        #[allow(unreachable_code, clippy::unused_unit)]
         let output = async_stream::try_stream! {
             loop {
                 let KeyWatchEvents::FullSync { value } = events.next().await;
@@ -54,6 +57,7 @@ impl proto::etcd_watcherd_service_server::EtcdWatcherdService for EtcdWatcherdSe
                 let response = proto::WatchKeyResponse { value };
                 yield response;
             }
+            ()
         };
         Ok(Response::new(Box::pin(output) as Self::WatchKeyStream))
     }
@@ -81,6 +85,9 @@ impl proto::etcd_watcherd_service_server::EtcdWatcherdService for EtcdWatcherdSe
             .map_err(|e| Status::internal(format!("etcd watcher error: {:?}", e)))?;
 
         let mut events = watch_handle.events();
+        // The loop never ends; the unit tail keeps the stream's future typed as `()`, which
+        // `!` no longer falls back to.
+        #[allow(unreachable_code, clippy::unused_unit)]
         let output = async_stream::try_stream! {
             use proto::watch_key_recursive_response::*;
             loop {
@@ -109,6 +116,7 @@ impl proto::etcd_watcherd_service_server::EtcdWatcherdService for EtcdWatcherdSe
                 };
                 yield response;
             }
+            ()
         };
 
         Ok(Response::new(

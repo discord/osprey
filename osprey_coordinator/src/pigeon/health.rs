@@ -144,6 +144,9 @@ impl Health for HealthServer {
             }
         };
 
+        // The loop never ends; the unit tail keeps the stream's future typed as `()`, which
+        // `!` no longer falls back to.
+        #[allow(unreachable_code, clippy::unused_unit)]
         let output = async_stream::try_stream! {
             yield bool_to_health_response(initial_value);
 
@@ -161,6 +164,7 @@ impl Health for HealthServer {
                     prev_value = new_value;
                 }
             }
+            ()
         };
 
         Ok(Response::new(Box::pin(output) as Self::WatchStream))

@@ -3,7 +3,7 @@ use crate::etcd::Client as EtcdClient;
 use crate::metrics::v2::{MetricsSender, SendMetricsError};
 use crate::pigeon::health::{HealthChecker, HealthServer};
 use crate::pigeon::pigeon_metrics::MetricsLayer;
-use crate::signals::{self, exit_signal};
+use crate::signals::exit_signal;
 use anyhow::Result;
 use futures::future::{MapErr, Shared};
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -24,7 +24,7 @@ use std::{
 use std::{collections::HashMap, sync::atomic::Ordering};
 use std::{env, time::Duration};
 use tokio::task::{spawn, JoinError};
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 use tokio::{sync::oneshot, time::Instant};
 use tokio_util::sync::CancellationToken;
 use tonic::body::BoxBody;
@@ -51,12 +51,16 @@ use router::Router;
 
 pub use tonic::server::NamedService;
 
+/// Serves `grpc_service` with its standard registration until `shutdown` resolves, then drains as
+/// [`ShutdownConfig`] describes once `drain_after` resolves too (see [`Server::with_drain_after`]).
 pub async fn serve<GS>(
     grpc_service: GS,
     service_name: &str,
     service_port: u16,
     announce_delay: Duration,
     shutdown_config: ShutdownConfig,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+    drain_after: impl Future<Output = ()> + Send + 'static,
 ) -> Result<()>
 where
     GS: GrpcService + NamedService + Clone + Send + 'static,
@@ -71,7 +75,8 @@ where
         .with_encoded_file_descriptor_set(crate::proto::PB_DESCRIPTOR_BYTES)
         .with_announce_delay(Some(announce_delay))
         .with_shutdown_config(shutdown_config)
-        .with_shutdown(signals::exit_signal())
+        .with_shutdown(shutdown)
+        .with_drain_after(drain_after)
         .serve()
         .await
 }
@@ -103,12 +108,14 @@ where
 /// How the server shuts down after it receives an exit signal.
 /// Set using [`Server::with_shutdown_config`].
 ///
-/// On the signal, health checks report `NOT_SERVING` (the empty service name included) and the
-/// server deregisters from discovery, but it keeps accepting connections and serving requests for
-/// `drain_delay`, so load balancers and clients have time to stop routing to it. Then it sends
-/// HTTP/2 GOAWAY on every connection, stops accepting, and waits up to `in_flight_timeout` for
-/// in-flight requests to finish before it stops. Clients that are still connected see GOAWAY and
-/// reconnect elsewhere instead of receiving errors.
+/// On the signal, health checks report `NOT_SERVING` (the empty service name included). Once the
+/// [`Server::with_drain_after`] gate opens (at once by default), the server deregisters from
+/// discovery, bounded by [`DEREGISTER_TIMEOUT`] and in parallel with the drain, and keeps
+/// accepting connections and serving requests for `drain_delay`, so load balancers and clients
+/// have time to stop routing to it. Then it sends HTTP/2 GOAWAY on every connection, stops
+/// accepting, and waits up to `in_flight_timeout` for in-flight requests to finish before it
+/// stops. Clients that are still connected see GOAWAY and reconnect elsewhere instead of
+/// receiving errors. A second exit signal skips whatever is left of the drain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShutdownConfig {
     pub drain_delay: Duration,
@@ -123,6 +130,10 @@ impl Default for ShutdownConfig {
         }
     }
 }
+
+/// The longest the server waits after the drain for its discovery deregistration, which runs in
+/// parallel with the drain. If etcd is unreachable the key expires with its lease TTL instead.
+pub const DEREGISTER_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct DiscoveryConfig {
     /// The delay to start announcing after the GRPC service is started.
@@ -139,6 +150,8 @@ struct DiscoveryConfig {
 /// other services in our ecosystem.
 pub struct Server {
     address: SocketAddr,
+    /// A listener that is already bound, used instead of binding `address`.
+    listener: Option<std::net::TcpListener>,
     /// If true, will not execute announce_delay or shutdown_config. Defaults to false.
     debug: bool,
 
@@ -158,6 +171,8 @@ pub struct Server {
 
     /// A signal to shutdown on.
     shutdown: Pin<Box<dyn Future<Output = ()> + Send>>,
+    /// After the shutdown signal, deregistering and draining wait for this.
+    drain_after: Pin<Box<dyn Future<Output = ()> + Send>>,
 
     /// A callback to be called synchronously after the server has received
     /// an interrupt signal but BEFORE being deregistered from service discovery
@@ -196,6 +211,7 @@ impl Server {
 
         Self {
             address,
+            listener: None,
             debug: false,
             shutdown_config: ShutdownConfig::default(),
             discovery_config,
@@ -203,6 +219,7 @@ impl Server {
             grpc_services,
             encoded_file_descriptor_sets: Vec::new(),
             shutdown: Box::pin(future::pending()),
+            drain_after: Box::pin(future::ready(())),
             pre_unannounce_callback: None,
             allow_http1_requests: false,
             http2_max_pending_accept_reset_streams: None,
@@ -252,6 +269,35 @@ impl Server {
         self
     }
 
+    /// Keeps the server registered in discovery, and serving as usual apart from its health
+    /// checks, from the exit signal until `drain_after` resolves; only then does the drain in
+    /// [`ShutdownConfig`] start. Defaults to resolving at once.
+    pub fn with_drain_after<F>(mut self, drain_after: F) -> Self
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        self.drain_after = Box::pin(drain_after);
+        self
+    }
+
+    /// Serves on a listener that is already bound instead of binding the port given to
+    /// [`Server::new`]. Call it before [`Server::with_standard_registration`], which registers
+    /// the server's port.
+    #[cfg_attr(not(test), allow(dead_code))] // Only tests call this.
+    pub fn with_listener(mut self, listener: std::net::TcpListener) -> Result<Self> {
+        self.address = listener.local_addr()?;
+        self.listener = Some(listener);
+        Ok(self)
+    }
+
+    /// Sets the etcd client used to announce registrations. Defaults to one built from
+    /// `ETCD_PEERS`.
+    #[cfg_attr(not(test), allow(dead_code))] // Only tests call this.
+    pub fn with_etcd_client(mut self, etcd_client: EtcdClient) -> Self {
+        self.discovery_config.etcd_client = Some(etcd_client);
+        self
+    }
+
     /// Sets the amount of time between grpc service start up and when the announcer
     /// starts. Use this setting if your service has a warm up.
     /// Defaults to 5 seconds.
@@ -288,18 +334,34 @@ impl Server {
     async fn serve_inner(self) -> Result<()> {
         let Server {
             address,
+            listener,
             debug,
             shutdown_config,
             metrics_prefix,
             discovery_config,
             grpc_services,
             shutdown,
+            drain_after,
             pre_unannounce_callback,
             encoded_file_descriptor_sets,
             allow_http1_requests,
             http2_max_pending_accept_reset_streams,
         } = self;
         info!("Starting service on {}", address);
+
+        // Listen for the exit signal from the start: a signal listener created later would not
+        // see a signal sent during the announce delay.
+        let stop = CancellationToken::new();
+        let _stop_listener = {
+            let stop = stop.clone();
+            AbortOnDrop(spawn(async move {
+                tokio::select! {
+                    _ = shutdown => warn!("Shutdown received."),
+                    _ = exit_signal() => warn!("Graceful exit signal received."),
+                }
+                stop.cancel();
+            }))
+        };
 
         // Start sending metrics if the caller has not started doing so.
         // The thread will be shut down when the future is resolved or dropped.
@@ -330,6 +392,7 @@ impl Server {
         let join_handle = spawn(async move {
             let result = listen_and_serve(
                 &address,
+                listener,
                 &metrics_prefix,
                 grpc_services,
                 HealthProtoServer::new(health_server),
@@ -356,10 +419,15 @@ impl Server {
             if !debug {
                 if let Some(announce_delay) = discovery_config.announce_delay {
                     // Give the service time to warm up before announcing.
-                    sleep(announce_delay).await;
+                    tokio::select! {
+                        _ = sleep(announce_delay) => {},
+                        _ = stop.cancelled() => {
+                            warn!("Exit signal received during the announce delay; not announcing.");
+                        },
+                    }
                 }
             }
-            if discovery_config.registrations.is_empty() {
+            if discovery_config.registrations.is_empty() || stop.is_cancelled() {
                 Vec::new()
             } else {
                 let etcd_client = discovery_config
@@ -378,30 +446,47 @@ impl Server {
             }
         };
 
-        let exit_signal = exit_signal();
-
         tokio::select! {
-            _ = shutdown => warn!("Shutdown received."),
+            _ = stop.cancelled() => {},
             _ = join_handle.clone() => warn!("Down received."),
-            _ = exit_signal => warn!("Graceful exit signal received."),
         };
 
         info!("Draining: health checks now report NOT_SERVING.");
         health_shutdown_tx.notify();
+
+        drain_after.await;
 
         // Execute pre_unannounce_callback if it exists before the service is de-registered (or marked as draining)
         // from service discovery.
         if let Some(callback) = pre_unannounce_callback {
             (callback)().await;
         }
-        let announcer_stops: FuturesUnordered<_> =
-            announcers.into_iter().map(|a| a.stop()).collect();
-        announcer_stops.for_each(|_| future::ready(())).await;
-        if !debug {
-            grpc_handle.shutdown(&shutdown_config).await?;
-        } else {
-            grpc_handle.stop().await?;
-        }
+        // Deregistration runs alongside the drain, so an unreachable etcd cannot hold it up.
+        let deregister = async {
+            let announcer_stops: FuturesUnordered<_> =
+                announcers.into_iter().map(|a| a.stop()).collect();
+            if timeout(
+                DEREGISTER_TIMEOUT,
+                announcer_stops.for_each(|_| future::ready(())),
+            )
+            .await
+            .is_err()
+            {
+                warn!(
+                    "Discovery deregistration did not finish in {:?}; the registration expires with its lease.",
+                    DEREGISTER_TIMEOUT
+                );
+            }
+        };
+        let stop_serving = async {
+            if !debug {
+                grpc_handle.shutdown(&shutdown_config).await
+            } else {
+                grpc_handle.stop().await
+            }
+        };
+        let ((), stopped) = tokio::join!(deregister, stop_serving);
+        stopped?;
         info!("Services stopped.");
         Ok(())
     }
@@ -409,6 +494,7 @@ impl Server {
 
 async fn listen_and_serve<'a, THealthServer>(
     address: &'a SocketAddr,
+    listener: Option<std::net::TcpListener>,
     metrics_prefix: &'a str,
     grpc_services: HashMap<&'static str, BoxGrpcService>,
     health_server: THealthServer,
@@ -463,7 +549,13 @@ where
         )
         .collect();
 
-    let mut incoming = AddrIncoming::bind(address)?;
+    let mut incoming = match listener {
+        Some(listener) => {
+            listener.set_nonblocking(true)?;
+            AddrIncoming::from_listener(tokio::net::TcpListener::from_std(listener)?)?
+        }
+        None => AddrIncoming::bind(address)?,
+    };
     incoming
         .set_keepalive(Some(TCP_KEEPALIVE_DURATION))
         .set_nodelay(true);
@@ -484,8 +576,12 @@ where
     Ok(())
 }
 
-/// Runs hyper's connection tasks so that they can all be dropped at once. hyper spawns each
-/// connection as its own task, so stopping the accept loop alone would leave them running.
+/// Runs hyper's tasks so that they can all be dropped at once. hyper spawns each connection, and
+/// each HTTP/2 stream, as its own task, so stopping the accept loop alone would leave them
+/// running.
+///
+/// Each task waits on its own child token, so polling a task touches only that task's token. The
+/// shared parent is locked only when a task starts and ends, and when it is cancelled.
 #[derive(Clone)]
 struct CancellableExecutor(CancellationToken);
 
@@ -495,13 +591,22 @@ where
     F::Output: Send + 'static,
 {
     fn execute(&self, fut: F) {
-        let cancelled = self.0.clone().cancelled_owned();
+        let cancelled = self.0.child_token().cancelled_owned();
         spawn(async move {
             tokio::select! {
                 _ = fut => {},
                 _ = cancelled => {},
             }
         });
+    }
+}
+
+/// Aborts a task when dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -559,20 +664,30 @@ impl GrpcHandle {
         self.request_counter.load(Ordering::Relaxed)
     }
 
-    /// Keeps serving for the drain delay, then stops gracefully within the in-flight timeout.
+    /// Keeps serving for the drain delay, then stops gracefully within the in-flight timeout. An
+    /// exit signal sent after this starts skips the rest of both.
     pub async fn shutdown(self, config: &ShutdownConfig) -> Result<()> {
+        let second_signal = exit_signal();
+        tokio::pin!(second_signal);
         let requests_before_drain = self.request_count();
         info!(
             "Serving for a {:?} drain delay before closing connections.",
             config.drain_delay
         );
-        sleep(config.drain_delay).await;
+        tokio::select! {
+            _ = sleep(config.drain_delay) => {},
+            _ = &mut second_signal => {
+                warn!("Second exit signal received; stopping without draining.");
+                return self.stop_within(Duration::ZERO, future::pending()).await;
+            },
+        }
         info!(
             "Drain delay over after {} requests; closing connections and waiting up to {:?} for in-flight requests.",
             self.request_count() - requests_before_drain,
             config.in_flight_timeout
         );
-        self.stop_within(config.in_flight_timeout).await
+        self.stop_within(config.in_flight_timeout, second_signal)
+            .await
     }
 
     /// Immediately stops the GRPC service and waits for it to finish. This function ignores the [`ShutdownConfig`].
@@ -584,21 +699,29 @@ impl GrpcHandle {
     }
 
     /// Sends GOAWAY, stops accepting, and waits for in-flight requests; drops every connection
-    /// still open once `in_flight_timeout` passes.
-    async fn stop_within(mut self, in_flight_timeout: Duration) -> Result<()> {
+    /// still open once `in_flight_timeout` passes or `cut_short` resolves.
+    async fn stop_within(
+        mut self,
+        in_flight_timeout: Duration,
+        cut_short: impl Future<Output = ()>,
+    ) -> Result<()> {
         let inner = self.inner.take().expect("invariant: missing inner");
         inner.shutdown_tx.send(()).ok();
         let started = Instant::now();
         tokio::select! {
             _ = inner.join_handle.clone() => {
                 info!("In-flight requests finished in {:?}.", started.elapsed());
+                return Ok(());
             },
             _ = sleep(in_flight_timeout) => {
                 warn!("In-flight requests did not finish in {:?}; stopping anyway.", in_flight_timeout);
-                inner.connections.cancel();
-                let _ = inner.join_handle.await;
+            },
+            _ = cut_short => {
+                warn!("Second exit signal received; dropping in-flight requests.");
             },
         }
+        inner.connections.cancel();
+        let _ = inner.join_handle.await;
         Ok(())
     }
 }

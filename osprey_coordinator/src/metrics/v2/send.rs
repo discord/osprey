@@ -285,7 +285,18 @@ mod tests {
         let client = StatsdClient::from_sink("", sink);
         let _sender = MetricsSender::builder().client(client).start();
 
-        let packet = receiver.recv().unwrap();
+        // Emitters that other tests registered with `emit_forever` may still be sending, in any
+        // order, so skip their packets.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let packet = loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let packet = receiver
+                .recv_timeout(remaining)
+                .expect("no `foo` packet before the deadline");
+            if packet.starts_with(b"foo:") {
+                break packet;
+            }
+        };
         let got = StatsdOutput::from_packets(iter::once(packet));
         assert_eq!(got, StatsdOutput::from([(b"foo:1|c".to_vec(), 1),]));
     }

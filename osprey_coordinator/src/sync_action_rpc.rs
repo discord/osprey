@@ -174,7 +174,8 @@ impl SyncActionServer {
     {
         // Set only once the sync server has drained and stopped (see `shutdown_handler`), so
         // this rejects only a request that slips in after the drain, before it is enqueued for
-        // workers whose bidi streams are about to close.
+        // workers whose bidi streams are about to close. Kept as a guard: expect
+        // `sync_classification_failure_shutting_down` to read about zero.
         if self.is_shutting_down.load(Ordering::Acquire) {
             self.metrics
                 .sync_classification_failure_shutting_down

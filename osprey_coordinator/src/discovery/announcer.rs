@@ -231,25 +231,62 @@ async fn announce(
         }
 
         let delay = tokio::time::sleep((ttl / 10) * 4).fuse();
+        // `stop` drops the drain sender as it sends the stop, so check the stop first.
         tokio::select! {
-            _ = delay => {},
+            biased;
             _ = &mut stop_rx => {
                 debug!("Stopping announce service: {:?}", registration);
                 for attempt in 0..SHUTDOWN_RETRY_ATTEMPTS {
                     if let Err(e) = directory::unregister(client, registration).await {
                         error!("Uannounce attempt {}: Failed to unregister. {}", attempt, e);
-                        backoff.sleep().await;
+                        if attempt + 1 < SHUTDOWN_RETRY_ATTEMPTS {
+                            backoff.sleep().await;
+                        }
                     } else {
                         info!("Unannounced service: {:?}", registration);
                         return;
                     }
                 }
+                // Stop announcing anyway: the key falls out of discovery when its TTL expires.
+                error!(
+                    "Giving up unregistering after {} attempts; the key expires in {:?}: {:?}",
+                    SHUTDOWN_RETRY_ATTEMPTS, ttl, registration
+                );
+                return;
             }
-            _ = &mut drain_rx => {
-                registration.draining = true;
-                refresh = false;
-                debug!("Reanouncing service as draining: {:?}", registration);
+            drain = &mut drain_rx => {
+                // An error means the sender was dropped, which is not a drain request.
+                if drain.is_ok() {
+                    registration.draining = true;
+                    refresh = false;
+                    debug!("Reanouncing service as draining: {:?}", registration);
+                }
             }
+            _ = delay => {},
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::time::{timeout, Instant};
+
+    #[tokio::test]
+    async fn stop_returns_when_etcd_is_unreachable() {
+        // Nothing listens on port 1, so every etcd request fails. A short TTL keeps the backoff
+        // between unregister attempts short.
+        let client = Arc::new(Client::new(&["http://127.0.0.1:1"]).unwrap());
+        let registration = ServiceRegistration::builder("announcer_test", 1234).build();
+        let announcer = ServiceAnnouncer::builder(registration, client)
+            .with_ttl(Duration::from_secs(2))
+            .start();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let stopping_at = Instant::now();
+        timeout(Duration::from_secs(20), announcer.stop())
+            .await
+            .expect("the announcer gives up unregistering and stops");
+        assert!(stopping_at.elapsed() < Duration::from_secs(10));
     }
 }

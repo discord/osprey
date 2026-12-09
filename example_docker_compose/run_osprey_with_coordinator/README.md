@@ -76,8 +76,8 @@ Configure the coordinator via environment variables in `docker-compose.yaml`:
 |----------|---------|-------------|
 | `OSPREY_COORDINATOR_BIDI_STREAM_PORT` | `19950` | Port for bidirectional streaming |
 | `OSPREY_COORDINATOR_SYNC_ACTION_PORT` | `19951` | Port for synchronous action API |
-| `OSPREY_COORDINATOR_SHUTDOWN_DRAIN_DELAY_SECS` | `15` | After SIGTERM, how long both servers keep serving while their health checks report `NOT_SERVING` |
-| `OSPREY_COORDINATOR_SHUTDOWN_IN_FLIGHT_TIMEOUT_SECS` | `15` | After the drain delay, how long the sync server waits for in-flight requests before it stops |
+| `OSPREY_COORDINATOR_SHUTDOWN_DRAIN_DELAY_SECS` | `15` | After SIGTERM, how long the sync server keeps serving while its health checks report `NOT_SERVING` (see [Shutdown timing](#shutdown-timing)) |
+| `OSPREY_COORDINATOR_SHUTDOWN_IN_FLIGHT_TIMEOUT_SECS` | `15` | After the drain delay, how long the sync server waits for in-flight requests before it stops; also how long the bidi server waits for worker streams to end once the queue has closed |
 | `SNOWFLAKE_API_ENDPOINT` | `http://snowflake-id-worker:8088` | Snowflake ID service endpoint |
 | `ETCD_PEERS` | `http://etcd:2379` | etcd connection string |
 | `OSPREY_KAFKA_BOOTSTRAP_SERVERS` | `kafka:29092` | Kafka broker addresses |
@@ -86,6 +86,19 @@ Configure the coordinator via environment variables in `docker-compose.yaml`:
 | `OSPREY_COORDINATOR_CONSUMER_TYPE` | `kafka` | Consumer type: `kafka` or `pubsub` |
 | `MAX_TIME_TO_SEND_TO_ASYNC_QUEUE_MS` | `500` | Max time to wait before queuing async actions |
 | `MAX_ACKING_RECEIVER_WAIT_TIME_MS` | `60000` | Max time to wait for worker ack/nack |
+
+### Shutdown timing
+
+On SIGTERM both servers' health checks report `NOT_SERVING`. Then:
+
+1. The sync server stays registered and keeps serving for the drain delay, sends GOAWAY, and waits up to the in-flight timeout. It deregisters from etcd alongside the drain, giving up after 5s if etcd is unreachable.
+2. Queued async actions are nacked at once. Sync actions keep flowing to workers until the sync server stops.
+3. The priority queue closes once the sync server has stopped and 30s have passed since SIGTERM, so workers can ack what they hold. Until then the bidi server stays registered, so workers that reconnect can still reach this pod.
+4. The bidi server then deregisters, sends GOAWAY, and waits up to the in-flight timeout for worker streams to end.
+
+A second SIGTERM or SIGINT skips what is left of the drain.
+
+The coordinator exits at most `max(drain delay + in-flight timeout, 30s) + in-flight timeout` after SIGTERM: 45s with the defaults. It logs this as `worst_case_exit` at startup. Keep `preStop` plus that time below the pod's `terminationGracePeriodSeconds`.
 
 ### Example Configuration
 

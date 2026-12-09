@@ -100,7 +100,8 @@ impl Health for HealthServer {
         let service_name = request.get_ref().service.as_str();
         if service_name.is_empty() {
             // The empty name is the whole server, and what the kubelet's gRPC probe asks for, so
-            // it reports the drain too.
+            // it reports the drain too. A liveness probe on it fails during the drain as well,
+            // which is harmless unless its failure threshold is shorter than the drain.
             return Ok(Response::new(bool_to_health_response(
                 !*self.shutting_down.borrow(),
             )));

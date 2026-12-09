@@ -76,6 +76,8 @@ Configure the coordinator via environment variables in `docker-compose.yaml`:
 |----------|---------|-------------|
 | `OSPREY_COORDINATOR_BIDI_STREAM_PORT` | `19950` | Port for bidirectional streaming |
 | `OSPREY_COORDINATOR_SYNC_ACTION_PORT` | `19951` | Port for synchronous action API |
+| `OSPREY_COORDINATOR_SHUTDOWN_DRAIN_DELAY_SECS` | `15` | After SIGTERM, how long both servers keep serving while their health checks report `NOT_SERVING` |
+| `OSPREY_COORDINATOR_SHUTDOWN_IN_FLIGHT_TIMEOUT_SECS` | `15` | After the drain delay, how long the sync server waits for in-flight requests before it stops |
 | `SNOWFLAKE_API_ENDPOINT` | `http://snowflake-id-worker:8088` | Snowflake ID service endpoint |
 | `ETCD_PEERS` | `http://etcd:2379` | etcd connection string |
 | `OSPREY_KAFKA_BOOTSTRAP_SERVERS` | `kafka:29092` | Kafka broker addresses |

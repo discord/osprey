@@ -26,6 +26,7 @@ use std::{env, time::Duration};
 use tokio::task::{spawn, JoinError};
 use tokio::time::sleep;
 use tokio::{sync::oneshot, time::Instant};
+use tokio_util::sync::CancellationToken;
 use tonic::body::BoxBody;
 use tonic_health::pb::health_server::HealthServer as HealthProtoServer;
 use tower::util::BoxCloneService;
@@ -41,6 +42,8 @@ mod pigeon_metrics;
 mod recover_error;
 mod router;
 mod status;
+#[cfg(test)]
+mod tests;
 mod utils;
 
 use self::utils::Error;
@@ -53,6 +56,7 @@ pub async fn serve<GS>(
     service_name: &str,
     service_port: u16,
     announce_delay: Duration,
+    shutdown_config: ShutdownConfig,
 ) -> Result<()>
 where
     GS: GrpcService + NamedService + Clone + Send + 'static,
@@ -66,6 +70,7 @@ where
         )
         .with_encoded_file_descriptor_set(crate::proto::PB_DESCRIPTOR_BYTES)
         .with_announce_delay(Some(announce_delay))
+        .with_shutdown_config(shutdown_config)
         .with_shutdown(signals::exit_signal())
         .serve()
         .await
@@ -95,23 +100,33 @@ where
 {
 }
 
-/// Defines the configuration of how the server will shut down after receiving an exit signal.
+/// How the server shuts down after it receives an exit signal.
 /// Set using [`Server::with_shutdown_config`].
-pub enum ShutdownConfig {
-    /// If requests have not stopped in `max_delay`, then the server will shut down anyways.
-    WaitForRequestsToStop {
-        /// The maximum amount of time to wait for requests to stop.
-        max_delay: Duration,
-        /// The amount of time to wait for no requests to be received before shutting down.
-        acquiesce_duration: Duration,
-    },
+///
+/// On the signal, health checks report `NOT_SERVING` (the empty service name included) and the
+/// server deregisters from discovery, but it keeps accepting connections and serving requests for
+/// `drain_delay`, so load balancers and clients have time to stop routing to it. Then it sends
+/// HTTP/2 GOAWAY on every connection, stops accepting, and waits up to `in_flight_timeout` for
+/// in-flight requests to finish before it stops. Clients that are still connected see GOAWAY and
+/// reconnect elsewhere instead of receiving errors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShutdownConfig {
+    pub drain_delay: Duration,
+    pub in_flight_timeout: Duration,
+}
+
+impl Default for ShutdownConfig {
+    fn default() -> Self {
+        Self {
+            drain_delay: Duration::from_secs(15),
+            in_flight_timeout: Duration::from_secs(15),
+        }
+    }
 }
 
 struct DiscoveryConfig {
     /// The delay to start announcing after the GRPC service is started.
     announce_delay: Option<Duration>,
-    /// The delay to deregister from service discovery after receiving an exit signal.
-    deregister_delay: Option<Duration>,
     /// The optional etcd-client struct for handling registration
     etcd_client: Option<EtcdClient>,
     /// Whether to wait for an existing key to be freed. Defaults to `false`. Timeout is required.
@@ -174,7 +189,6 @@ impl Server {
 
         let discovery_config = DiscoveryConfig {
             announce_delay: Some(Duration::from_secs(5)),
-            deregister_delay: None,
             etcd_client: None,
             registrations: Vec::new(),
             wait_for_free_key_timeout: None,
@@ -183,10 +197,7 @@ impl Server {
         Self {
             address,
             debug: false,
-            shutdown_config: ShutdownConfig::WaitForRequestsToStop {
-                max_delay: Duration::from_secs(300),
-                acquiesce_duration: Duration::from_secs(15),
-            },
+            shutdown_config: ShutdownConfig::default(),
             discovery_config,
             metrics_prefix: metrics_prefix.into(),
             grpc_services,
@@ -232,6 +243,12 @@ impl Server {
         NS: Future<Output = ()> + Send + 'static,
     {
         self.shutdown = Box::pin(shutdown);
+        self
+    }
+
+    /// Sets how the server drains after an exit signal. Defaults to [`ShutdownConfig::default`].
+    pub fn with_shutdown_config(mut self, shutdown_config: ShutdownConfig) -> Self {
+        self.shutdown_config = shutdown_config;
         self
     }
 
@@ -307,6 +324,8 @@ impl Server {
         let (health_server, health_shutdown_tx) = HealthServer::new(health_checks);
 
         let request_counter_for_server = request_counter.clone();
+        let connections = CancellationToken::new();
+        let connections_for_server = connections.clone();
         let error_nullifier: ErrorNullifier = |_| ();
         let join_handle = spawn(async move {
             let result = listen_and_serve(
@@ -319,6 +338,7 @@ impl Server {
                 allow_http1_requests,
                 http2_max_pending_accept_reset_streams,
                 request_counter_for_server,
+                connections_for_server,
             )
             .await;
             warn!("GRPC server ({:?}) stopped serving. {:?}", address, result);
@@ -328,8 +348,8 @@ impl Server {
         let grpc_handle = GrpcHandle::builder(
             shutdown_tx,
             join_handle.clone(),
+            connections,
             request_counter,
-            shutdown_config,
         );
 
         let announcers: Vec<ServiceAnnouncer> = {
@@ -366,14 +386,7 @@ impl Server {
             _ = exit_signal => warn!("Graceful exit signal received."),
         };
 
-        if !debug {
-            if let Some(deregister_delay) = discovery_config.deregister_delay {
-                // Give service time to drain while still being discoverable.
-                sleep(deregister_delay).await;
-            }
-        }
-
-        info!("Stopping services.");
+        info!("Draining: health checks now report NOT_SERVING.");
         health_shutdown_tx.notify();
 
         // Execute pre_unannounce_callback if it exists before the service is de-registered (or marked as draining)
@@ -385,7 +398,7 @@ impl Server {
             announcers.into_iter().map(|a| a.stop()).collect();
         announcer_stops.for_each(|_| future::ready(())).await;
         if !debug {
-            grpc_handle.shutdown().await?;
+            grpc_handle.shutdown(&shutdown_config).await?;
         } else {
             grpc_handle.stop().await?;
         }
@@ -404,6 +417,7 @@ async fn listen_and_serve<'a, THealthServer>(
     allow_http1_requests: bool,
     http2_max_pending_accept_reset_streams: Option<usize>,
     request_counter: Arc<AtomicUsize>,
+    connections: CancellationToken,
 ) -> Result<()>
 where
     THealthServer: GrpcService + NamedService + Clone + Send + 'static,
@@ -455,7 +469,8 @@ where
         .set_nodelay(true);
     let server = hyper::Server::builder(InstrumentedIncoming::new(incoming))
         .http2_only(!allow_http1_requests)
-        .http2_max_pending_accept_reset_streams(http2_max_pending_accept_reset_streams);
+        .http2_max_pending_accept_reset_streams(http2_max_pending_accept_reset_streams)
+        .executor(CancellableExecutor(connections));
 
     server
         .serve(middleware::ServiceFactory {
@@ -467,6 +482,27 @@ where
         .await?;
 
     Ok(())
+}
+
+/// Runs hyper's connection tasks so that they can all be dropped at once. hyper spawns each
+/// connection as its own task, so stopping the accept loop alone would leave them running.
+#[derive(Clone)]
+struct CancellableExecutor(CancellationToken);
+
+impl<F> hyper::rt::Executor<F> for CancellableExecutor
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    fn execute(&self, fut: F) {
+        let cancelled = self.0.clone().cancelled_owned();
+        spawn(async move {
+            tokio::select! {
+                _ = fut => {},
+                _ = cancelled => {},
+            }
+        });
+    }
 }
 
 type BoxGrpcService = BoxCloneService<Request<Body>, Response<BoxBody>, Error>;
@@ -489,32 +525,32 @@ type SharedErrorNullifiedJoinHandle = Shared<MapErr<tokio::task::JoinHandle<()>,
 struct GrpcHandleInner {
     shutdown_tx: oneshot::Sender<()>,
     join_handle: SharedErrorNullifiedJoinHandle,
+    connections: CancellationToken,
 }
 
 /// A [`GrpcHandle`] can stop a GRPC service when dropped or when [`GrpcHandle::stop`] is called.
 ///
 /// It can also see the number of requests that have been received by the GRPC service during it's
-/// lifetime by calling [`GrpcHandle::get_request_count`].
+/// lifetime by calling [`GrpcHandle::request_count`].
 pub struct GrpcHandle {
     inner: Option<GrpcHandleInner>,
     request_counter: Arc<AtomicUsize>,
-    shutdown_config: ShutdownConfig,
 }
 
 impl GrpcHandle {
     pub fn builder(
         shutdown_tx: oneshot::Sender<()>,
         join_handle: SharedErrorNullifiedJoinHandle,
+        connections: CancellationToken,
         request_counter: Arc<AtomicUsize>,
-        shutdown_config: ShutdownConfig,
     ) -> GrpcHandle {
         Self {
             inner: Some(GrpcHandleInner {
                 shutdown_tx,
                 join_handle,
+                connections,
             }),
             request_counter,
-            shutdown_config,
         }
     }
 
@@ -523,50 +559,20 @@ impl GrpcHandle {
         self.request_counter.load(Ordering::Relaxed)
     }
 
-    /// Stops the GRPC service in accordance to the [`ShutdownConfig`] supplied to the [`Server`] builder.
-    pub async fn shutdown(self) -> Result<()> {
-        match self.shutdown_config {
-            ShutdownConfig::WaitForRequestsToStop {
-                max_delay,
-                acquiesce_duration,
-            } => {
-                // Future that waits for requests to stop, returning the time it took for requests to stop.
-                let stopped_future = async {
-                    let mut prev_request_count = self.request_count();
-                    let start_time = Instant::now();
-
-                    // This tracks the time at when we last observed an incoming request.
-                    let mut acequiesce_start = start_time;
-
-                    // Poll the request counter, detecting a period where there are no requests
-                    // for at least `acquiesce_duration`.
-                    loop {
-                        sleep(Duration::from_millis(100)).await;
-
-                        let current_request_count = self.request_count();
-                        if prev_request_count != current_request_count {
-                            prev_request_count = current_request_count;
-                            acequiesce_start = Instant::now();
-                        } else {
-                            if acequiesce_start.elapsed() > acquiesce_duration {
-                                return start_time.elapsed();
-                            }
-                        }
-                    }
-                };
-
-                info!("Waiting for requests to stop, will wait for no requests to be received for {:?}, or at most {:?} before stopping.", acquiesce_duration, max_delay);
-                tokio::select! {
-                    elapsed = stopped_future => {
-                        info!("Requests have stopped in {:?}. Shutting down.", elapsed);
-                    },
-                    _ = sleep(max_delay) => {
-                        info!("Requests have not acquiesced in {:?}. Shutting down anyways.", max_delay);
-                    },
-                }
-            }
-        };
-        self.stop().await
+    /// Keeps serving for the drain delay, then stops gracefully within the in-flight timeout.
+    pub async fn shutdown(self, config: &ShutdownConfig) -> Result<()> {
+        let requests_before_drain = self.request_count();
+        info!(
+            "Serving for a {:?} drain delay before closing connections.",
+            config.drain_delay
+        );
+        sleep(config.drain_delay).await;
+        info!(
+            "Drain delay over after {} requests; closing connections and waiting up to {:?} for in-flight requests.",
+            self.request_count() - requests_before_drain,
+            config.in_flight_timeout
+        );
+        self.stop_within(config.in_flight_timeout).await
     }
 
     /// Immediately stops the GRPC service and waits for it to finish. This function ignores the [`ShutdownConfig`].
@@ -574,6 +580,25 @@ impl GrpcHandle {
         let inner = self.inner.take().expect("invariant: missing inner");
         inner.shutdown_tx.send(()).ok();
         let _ = inner.join_handle.await;
+        Ok(())
+    }
+
+    /// Sends GOAWAY, stops accepting, and waits for in-flight requests; drops every connection
+    /// still open once `in_flight_timeout` passes.
+    async fn stop_within(mut self, in_flight_timeout: Duration) -> Result<()> {
+        let inner = self.inner.take().expect("invariant: missing inner");
+        inner.shutdown_tx.send(()).ok();
+        let started = Instant::now();
+        tokio::select! {
+            _ = inner.join_handle.clone() => {
+                info!("In-flight requests finished in {:?}.", started.elapsed());
+            },
+            _ = sleep(in_flight_timeout) => {
+                warn!("In-flight requests did not finish in {:?}; stopping anyway.", in_flight_timeout);
+                inner.connections.cancel();
+                let _ = inner.join_handle.await;
+            },
+        }
         Ok(())
     }
 }

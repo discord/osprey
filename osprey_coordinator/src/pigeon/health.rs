@@ -1,4 +1,4 @@
-use futures::stream::{Stream, StreamExt};
+use futures::stream::Stream;
 use std::borrow::Cow;
 use std::pin::Pin;
 use std::time::Duration;
@@ -99,8 +99,11 @@ impl Health for HealthServer {
     ) -> Result<Response<HealthCheckResponse>, Status> {
         let service_name = request.get_ref().service.as_str();
         if service_name.is_empty() {
-            // Liveness check should always return Serving.
-            return Ok(Response::new(bool_to_health_response(true)));
+            // The empty name is the whole server, and what the kubelet's gRPC probe asks for, so
+            // it reports the drain too.
+            return Ok(Response::new(bool_to_health_response(
+                !*self.shutting_down.borrow(),
+            )));
         }
 
         if service_name == HEALTH_CHECK_ALL_PSEUDO_SERVICE {
@@ -125,18 +128,22 @@ impl Health for HealthServer {
         request: Request<HealthCheckRequest>,
     ) -> Result<Response<Self::WatchStream>, Status> {
         let service_name = request.get_ref().service.to_string();
-        if service_name.is_empty() {
-            // Liveness check should always return Serving,
-            // and then stay open forever.
-            return Ok(Response::new(Box::pin(
-                futures::stream::once(async { Ok(bool_to_health_response(true)) })
-                    .chain(futures::stream::pending()),
-            )));
-        }
         let HealthServer {
             callbacks,
             mut shutting_down,
         } = self.clone();
+        if service_name.is_empty() {
+            let serving = !*shutting_down.borrow_and_update();
+            let output = async_stream::stream! {
+                yield Ok(bool_to_health_response(serving));
+                if serving {
+                    let _ = shutting_down.changed().await;
+                    yield Ok(bool_to_health_response(false));
+                }
+                futures::future::pending::<()>().await;
+            };
+            return Ok(Response::new(Box::pin(output) as Self::WatchStream));
+        }
         let initial_value = match callbacks.get(service_name.as_str()) {
             Some(checks) => HealthServer::is_healthy_and_update(checks, &mut shutting_down),
             None => {

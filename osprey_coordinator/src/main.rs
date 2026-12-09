@@ -68,7 +68,26 @@ struct CliOptions {
         env = "OSPREY_COORDINATOR_SERVICE_NAME"
     )]
     service_name: String,
+    /// After SIGTERM, how long both gRPC servers keep serving while reporting NOT_SERVING, so
+    /// load balancers and clients stop routing here before connections close.
+    #[arg(
+        long,
+        default_value = "15",
+        env = "OSPREY_COORDINATOR_SHUTDOWN_DRAIN_DELAY_SECS"
+    )]
+    shutdown_drain_delay_secs: u64,
+    /// After the drain delay, how long the sync server waits for in-flight requests.
+    #[arg(
+        long,
+        default_value = "15",
+        env = "OSPREY_COORDINATOR_SHUTDOWN_IN_FLIGHT_TIMEOUT_SECS"
+    )]
+    shutdown_in_flight_timeout_secs: u64,
 }
+
+/// How long after SIGTERM workers can still ack actions they were dispatched before the priority
+/// queue closes and ends their bidi streams.
+const WORKER_ACK_HOLD: Duration = Duration::from_secs(30);
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -152,18 +171,40 @@ async fn main() -> Result<()> {
         "registering coordinator services in etcd"
     );
 
+    let drain_delay = Duration::from_secs(opts.shutdown_drain_delay_secs);
+    let sync_in_flight_timeout = Duration::from_secs(opts.shutdown_in_flight_timeout_secs);
+    let sync_shutdown = pigeon::ShutdownConfig {
+        drain_delay,
+        in_flight_timeout: sync_in_flight_timeout,
+    };
+    // The bidi streams carry the workers' acks for sync and async actions alike, so they must
+    // outlast the sync drain and the ack hold; they end when the priority queue closes.
+    let bidi_shutdown = pigeon::ShutdownConfig {
+        drain_delay,
+        in_flight_timeout: WORKER_ACK_HOLD.max(sync_in_flight_timeout),
+    };
+    tracing::info!(?sync_shutdown, ?bidi_shutdown, "graceful shutdown timings");
+
     let grpc_bidi_stream_service_fut = pigeon::serve(
         osprey_coordinator_grpc_bidi_stream_service,
         &bidi_service_name,
         opts.bidi_stream_port,
         Duration::from_secs(30),
+        bidi_shutdown,
     );
-    let sync_action_service_fut = pigeon::serve(
-        osprey_coordinator_sync_action_service,
-        &sync_action_service_name,
-        opts.sync_action_port,
-        Duration::from_secs(60),
-    );
+    let (sync_stopped_tx, sync_stopped_rx) = tokio::sync::oneshot::channel::<()>();
+    let sync_action_service_fut = async move {
+        let result = pigeon::serve(
+            osprey_coordinator_sync_action_service,
+            &sync_action_service_name,
+            opts.sync_action_port,
+            Duration::from_secs(60),
+            sync_shutdown,
+        )
+        .await;
+        let _ = sync_stopped_tx.send(());
+        result
+    };
 
     tracing::info!("starting priority queue metrics worker");
     let _drop_guard =
@@ -173,6 +214,11 @@ async fn main() -> Result<()> {
         priority_queue_sender.clone(),
         priority_queue_receiver.clone(),
         is_shutting_down.clone(),
+        signals::exit_signal(),
+        async move {
+            let _ = sync_stopped_rx.await;
+        },
+        WORKER_ACK_HOLD,
     );
 
     tracing::info!("starting consumer/bidi stream/sync classification rpc");

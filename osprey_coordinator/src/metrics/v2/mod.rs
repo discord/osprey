@@ -2,6 +2,14 @@ mod counter;
 mod gauge;
 mod histogram;
 mod send;
+
+/// Emitters and the sender are process-wide, so a test that registers either holds this lock to
+/// keep its metrics out of other tests' output.
+#[cfg(test)]
+pub(crate) fn process_metrics_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 #[cfg(test)]
 pub(crate) mod statsd_output;
 

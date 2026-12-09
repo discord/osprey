@@ -260,6 +260,7 @@ mod tests {
 
     #[test]
     fn test_send() {
+        let _lock = crate::metrics::v2::process_metrics_test_lock();
         struct MyMetricsEmitter {}
 
         impl MetricsEmitter for MyMetricsEmitter {

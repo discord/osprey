@@ -51,22 +51,32 @@ pub fn spawn_shutdown_handler(
         tracing::info!("got exit signal");
         priority_queue_receiver.nack_all_async();
         tracing::info!("nacked all queued async actions; waiting for the sync server to drain");
-        let forced = tokio::select! {
+        let mut forced = tokio::select! {
             stopped = timeout(sync_stop_timeout, sync_server_stopped) => {
-                if stopped.is_err() {
-                    tracing::warn!(?sync_stop_timeout, "sync server did not stop in time; closing anyway");
+                match stopped {
+                    Ok(()) => tracing::info!("sync server stopped"),
+                    Err(_) => tracing::warn!(
+                        ?sync_stop_timeout,
+                        "sync server did not stop in time; rejecting new sync actions anyway"
+                    ),
                 }
                 false
             }
-            _ = &mut force_signal => true,
+            _ = &mut force_signal => {
+                tracing::warn!("second exit signal; rejecting new sync actions before the sync server stops");
+                true
+            }
         };
         is_shutting_down.store(true, Ordering::Release);
         priority_queue_receiver.nack_all_sync();
-        tracing::info!("sync server stopped; nacked all queued sync actions");
+        tracing::info!(forced, "nacked all queued sync actions");
         if !forced {
             tokio::select! {
                 _ = sleep_until(signalled_at + ack_hold) => {}
-                _ = &mut force_signal => {}
+                _ = &mut force_signal => {
+                    tracing::warn!("second exit signal; closing the queue before the ack hold ends");
+                    forced = true;
+                }
             }
         }
         priority_queue_sender.close();

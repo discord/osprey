@@ -129,6 +129,7 @@ async fn main() -> Result<()> {
             priority_queue_sender.clone(),
             priority_queue_receiver.clone(),
             metrics.clone(),
+            shutdown.clone(),
         ));
 
     let is_shutting_down = Arc::new(AtomicBool::new(false));

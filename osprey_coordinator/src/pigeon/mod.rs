@@ -446,15 +446,34 @@ impl Server {
             }
         };
 
-        tokio::select! {
-            _ = stop.cancelled() => {},
-            _ = join_handle.clone() => warn!("Down received."),
+        let server_down = tokio::select! {
+            _ = stop.cancelled() => false,
+            _ = join_handle.clone() => {
+                warn!("Down received.");
+                true
+            },
+        };
+        // A later exit signal skips the rest of the drain.
+        let forced = CancellationToken::new();
+        let _forced_listener = {
+            let forced = forced.clone();
+            AbortOnDrop(spawn(async move {
+                exit_signal().await;
+                warn!("Second exit signal received; skipping the rest of the drain.");
+                forced.cancel();
+            }))
         };
 
         info!("Draining: health checks now report NOT_SERVING.");
         health_shutdown_tx.notify();
 
-        drain_after.await;
+        // Nothing is left to drain for once the server has stopped on its own.
+        if !server_down {
+            tokio::select! {
+                _ = drain_after => {},
+                _ = forced.cancelled() => {},
+            }
+        }
 
         // Execute pre_unannounce_callback if it exists before the service is de-registered (or marked as draining)
         // from service discovery.
@@ -465,22 +484,24 @@ impl Server {
         let deregister = async {
             let announcer_stops: FuturesUnordered<_> =
                 announcers.into_iter().map(|a| a.stop()).collect();
-            if timeout(
-                DEREGISTER_TIMEOUT,
-                announcer_stops.for_each(|_| future::ready(())),
-            )
-            .await
-            .is_err()
-            {
-                warn!(
-                    "Discovery deregistration did not finish in {:?}; the registration expires with its lease.",
-                    DEREGISTER_TIMEOUT
-                );
+            tokio::select! {
+                finished = timeout(
+                    DEREGISTER_TIMEOUT,
+                    announcer_stops.for_each(|_| future::ready(())),
+                ) => if finished.is_err() {
+                    warn!(
+                        "Discovery deregistration did not finish in {:?}; the registration expires with its lease.",
+                        DEREGISTER_TIMEOUT
+                    );
+                },
+                _ = forced.cancelled() => {
+                    warn!("Not waiting for discovery deregistration; the registration expires with its lease.");
+                },
             }
         };
         let stop_serving = async {
             if !debug {
-                grpc_handle.shutdown(&shutdown_config).await
+                grpc_handle.shutdown(&shutdown_config, &forced).await
             } else {
                 grpc_handle.stop().await
             }
@@ -664,11 +685,9 @@ impl GrpcHandle {
         self.request_counter.load(Ordering::Relaxed)
     }
 
-    /// Keeps serving for the drain delay, then stops gracefully within the in-flight timeout. An
-    /// exit signal sent after this starts skips the rest of both.
-    pub async fn shutdown(self, config: &ShutdownConfig) -> Result<()> {
-        let second_signal = exit_signal();
-        tokio::pin!(second_signal);
+    /// Keeps serving for the drain delay, then stops gracefully within the in-flight timeout.
+    /// Cancelling `forced` skips the rest of both.
+    pub async fn shutdown(self, config: &ShutdownConfig, forced: &CancellationToken) -> Result<()> {
         let requests_before_drain = self.request_count();
         info!(
             "Serving for a {:?} drain delay before closing connections.",
@@ -676,8 +695,7 @@ impl GrpcHandle {
         );
         tokio::select! {
             _ = sleep(config.drain_delay) => {},
-            _ = &mut second_signal => {
-                warn!("Second exit signal received; stopping without draining.");
+            _ = forced.cancelled() => {
                 return self.stop_within(Duration::ZERO, future::pending()).await;
             },
         }
@@ -686,7 +704,7 @@ impl GrpcHandle {
             self.request_count() - requests_before_drain,
             config.in_flight_timeout
         );
-        self.stop_within(config.in_flight_timeout, second_signal)
+        self.stop_within(config.in_flight_timeout, forced.cancelled())
             .await
     }
 

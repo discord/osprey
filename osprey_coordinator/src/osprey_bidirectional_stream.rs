@@ -7,8 +7,9 @@ use proto::action_request::ActionRequest;
 use std::sync::Arc;
 use std::{error::Error, io::ErrorKind};
 use tokio::sync::mpsc::{self, Sender};
-use tokio::time::{timeout, Duration, Instant};
+use tokio::time::{sleep, Duration, Instant};
 use tokio_stream::{wrappers::ReceiverStream, StreamExt};
+use tokio_util::sync::CancellationToken;
 
 use crate::metrics::counters::StaticCounter;
 use crate::metrics::histograms::StaticHistogram;
@@ -54,6 +55,9 @@ pub struct OspreyCoordinatorServer {
     #[allow(unused)]
     priority_queue_sender: PriorityQueueSender, // TODO: use this for retrying sync actions
     metrics: Arc<OspreyCoordinatorMetrics>,
+    /// Cancelled on the exit signal. From then on idle streams are kept: a worker that leaves a
+    /// draining coordinator may never come back, and the draining sync server still needs it.
+    shutting_down: CancellationToken,
 }
 
 impl OspreyCoordinatorServer {
@@ -61,11 +65,13 @@ impl OspreyCoordinatorServer {
         priority_queue_sender: PriorityQueueSender,
         priority_queue_receiver: PriorityQueueReceiver,
         metrics: Arc<OspreyCoordinatorMetrics>,
+        shutting_down: CancellationToken,
     ) -> OspreyCoordinatorServer {
         OspreyCoordinatorServer {
             priority_queue_sender,
             priority_queue_receiver,
             metrics,
+            shutting_down,
         }
     }
 }
@@ -115,6 +121,7 @@ async fn handle_request(
     action_receiver: &PriorityQueueReceiver,
     metrics: Arc<OspreyCoordinatorMetrics>,
     receive_timeout: Duration,
+    shutting_down: &CancellationToken,
 ) -> Result<UpdateClientStateOrDisconnect> {
     match request
         .request
@@ -128,10 +135,20 @@ async fn handle_request(
                 handle_action_request(action_request, client_state, metrics.clone())?;
             tracing::debug!("awaiting action from priority queue");
             let priority_queue_receive_start_time = Instant::now();
-            let result = timeout(receive_timeout, action_receiver.recv(metrics.clone())).await;
+            // The stream ends when the queue closes, so during shutdown there is no idle timeout.
+            let idle_timeout = async {
+                sleep(receive_timeout).await;
+                if shutting_down.is_cancelled() {
+                    std::future::pending::<()>().await;
+                }
+            };
+            let result = tokio::select! {
+                received = action_receiver.recv(metrics.clone()) => Some(received),
+                _ = idle_timeout => None,
+            };
             let ackable_action = match result {
-                Ok(Ok(ackable_action)) => ackable_action,
-                Ok(Err(_)) | Err(_) => {
+                Some(Ok(ackable_action)) => ackable_action,
+                Some(Err(_)) | None => {
                     tracing::error!(
                         "Took too long to get action from priority queue, disconnecting"
                     );
@@ -189,6 +206,7 @@ impl proto::osprey_coordinator_service_server::OspreyCoordinatorService
         let (tx, rx) = mpsc::channel(128);
         let action_receiver = self.priority_queue_receiver.clone();
         let metrics = self.metrics.clone();
+        let shutting_down = self.shutting_down.clone();
         let max_pq_receive_await_time_ms = Duration::from_millis(
             std::env::var("MAX_PQ_RECEIVE_AWAIT_TIME_MS")
                 .unwrap_or("5000".to_string())
@@ -222,6 +240,7 @@ impl proto::osprey_coordinator_service_server::OspreyCoordinatorService
                             &action_receiver,
                             metrics.clone(),
                             max_pq_receive_await_time_ms,
+                            &shutting_down,
                         )
                         .await
                         {
@@ -355,6 +374,7 @@ mod tests {
             priority_queue_sender.clone(),
             priority_queue_receiver,
             metrics.clone(),
+            CancellationToken::new(),
         );
 
         let initial_action_request = proto::Request {
@@ -432,5 +452,98 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    fn initial_request() -> proto::Request {
+        proto::Request {
+            request: Some(proto::request::Request::ActionRequest(
+                proto::ActionRequest {
+                    action_request: Some(proto::action_request::ActionRequest::Initial(
+                        proto::ClientDetails::default(),
+                    )),
+                },
+            )),
+        }
+    }
+
+    fn ack_request() -> proto::Request {
+        proto::Request {
+            request: Some(proto::request::Request::ActionRequest(
+                proto::ActionRequest {
+                    action_request: Some(proto::action_request::ActionRequest::AckOrNack(
+                        proto::AckOrNack {
+                            ack_id: 0,
+                            ack_or_nack: Some(proto::ack_or_nack::AckOrNack::Ack(proto::Ack {
+                                execution_result: None,
+                                verdicts: None,
+                            })),
+                        },
+                    )),
+                },
+            )),
+        }
+    }
+
+    /// Opens a worker stream that asks for an action and acks the first one it gets.
+    async fn idle_worker_stream(
+        shutting_down: CancellationToken,
+    ) -> (
+        PriorityQueueSender,
+        ReceiverStream<Result<proto::OspreyCoordinatorAction, tonic::Status>>,
+    ) {
+        let (sender, receiver) = create_ackable_action_priority_queue();
+        let server = OspreyCoordinatorServer::new(
+            sender.clone(),
+            receiver,
+            OspreyCoordinatorMetrics::new(),
+            shutting_down,
+        );
+        let request = crate::tonic_mock::streaming_request(vec![initial_request(), ack_request()]);
+        let actions = server
+            .osprey_bidirectional_stream(request)
+            .await
+            .unwrap()
+            .into_inner();
+        (sender, actions)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_stream_disconnects_after_the_receive_timeout() {
+        let (_sender, mut actions) = idle_worker_stream(CancellationToken::new()).await;
+        let ended = tokio::time::timeout(Duration::from_secs(6), actions.next())
+            .await
+            .expect("the idle stream ends");
+        assert!(ended.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_stream_is_kept_once_shutdown_has_started() {
+        let shutting_down = CancellationToken::new();
+        let (sender, mut actions) = idle_worker_stream(shutting_down.clone()).await;
+        shutting_down.cancel();
+        tokio::time::sleep(Duration::from_secs(6)).await;
+
+        let (action, acked) = AckableAction::new(proto::OspreyCoordinatorAction {
+            action_id: 7,
+            ..Default::default()
+        });
+        sender.send_sync(action).await.unwrap();
+        let sent = tokio::time::timeout(Duration::from_secs(1), actions.next())
+            .await
+            .expect("the worker still gets actions")
+            .unwrap()
+            .unwrap();
+        assert_eq!(sent.action_id, 7);
+        let ack = tokio::time::timeout(Duration::from_secs(1), acked)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(ack, crate::priority_queue::AckOrNack::Ack(_)));
+
+        sender.close();
+        let ended = tokio::time::timeout(Duration::from_secs(1), actions.next())
+            .await
+            .expect("the stream ends when the queue closes");
+        assert!(ended.is_none());
     }
 }

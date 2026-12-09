@@ -93,7 +93,7 @@ On SIGTERM both servers' health checks report `NOT_SERVING`. Then:
 
 1. The sync server stays registered and keeps serving for the drain delay, sends GOAWAY, and waits up to the in-flight timeout. It deregisters from etcd alongside the drain, giving up after 5s if etcd is unreachable.
 2. Queued async actions are nacked at once. Sync actions keep flowing to workers until the sync server stops.
-3. The priority queue closes once the sync server has stopped and 30s have passed since SIGTERM, so workers can ack what they hold. Until then the bidi server stays registered, so workers that reconnect can still reach this pod.
+3. The priority queue closes once the sync server has stopped and 30s have passed since SIGTERM, so workers can ack what they hold. Until then the bidi server stays registered, so workers that reconnect can still reach this pod, and idle worker streams are not dropped after `MAX_PQ_RECEIVE_AWAIT_TIME_MS`, so workers that dial a load-balanced address stay too.
 4. The bidi server then deregisters, sends GOAWAY, and waits up to the in-flight timeout for worker streams to end.
 
 A second SIGTERM or SIGINT skips what is left of the drain.

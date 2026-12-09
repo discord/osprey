@@ -153,11 +153,33 @@ async fn health(channel: Channel, service: &str) -> ServingStatus {
 }
 
 async fn process_action(channel: Channel) -> Result<ProcessActionResponse, Code> {
+    process_action_status(channel)
+        .await
+        .map_err(|status| status.code())
+}
+
+async fn process_action_status(channel: Channel) -> Result<ProcessActionResponse, Box<Status>> {
     OspreyCoordinatorSyncActionServiceClient::new(channel)
         .process_action(ProcessActionRequest::default())
         .await
         .map(Response::into_inner)
-        .map_err(|status| status.code())
+        .map_err(Box::new)
+}
+
+/// Whether the request was queued on a connection that closed, after GOAWAY, before the request
+/// was sent. grpc-core retries these transparently; tonic does not.
+fn never_sent(status: &Status) -> bool {
+    let mut source = std::error::Error::source(status);
+    while let Some(error) = source {
+        if error
+            .downcast_ref::<hyper::Error>()
+            .is_some_and(hyper::Error::is_canceled)
+        {
+            return true;
+        }
+        source = error.source();
+    }
+    false
 }
 
 fn config(drain_delay: Duration, in_flight_timeout: Duration) -> ShutdownConfig {
@@ -408,8 +430,13 @@ async fn load_moves_to_another_server_without_errors_during_a_drain() {
             let (channel, stop_load, errors) = (channel.clone(), stop_load.clone(), errors.clone());
             tokio::spawn(async move {
                 while !stop_load.load(Ordering::Relaxed) {
-                    if let Err(code) = process_action(channel.clone()).await {
-                        errors.lock().unwrap().push(code);
+                    // tonic clients of a draining coordinator need this same retry.
+                    let mut result = process_action_status(channel.clone()).await;
+                    if matches!(&result, Err(status) if never_sent(status)) {
+                        result = process_action_status(channel.clone()).await;
+                    }
+                    if let Err(status) = result {
+                        errors.lock().unwrap().push(format!("{status:?}"));
                     }
                     sleep(Duration::from_millis(5)).await;
                 }
@@ -429,7 +456,7 @@ async fn load_moves_to_another_server_without_errors_during_a_drain() {
         task.await.unwrap();
     }
 
-    assert_eq!(*errors.lock().unwrap(), Vec::<Code>::new());
+    assert_eq!(*errors.lock().unwrap(), Vec::<String>::new());
     assert!(draining_served.load(Ordering::Relaxed) > 0);
     assert!(
         other_served.load(Ordering::Relaxed) > other_served_when_drained,

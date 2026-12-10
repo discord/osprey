@@ -23,10 +23,12 @@ mod tokio_utils;
 mod tonic_mock;
 use anyhow::Result;
 use clap::Parser;
+use futures::future::{self, FutureExt};
 use proto::osprey_coordinator_sync_action::osprey_coordinator_sync_action_service_server::OspreyCoordinatorSyncActionServiceServer;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 use crate::coordinator_metrics::OspreyCoordinatorMetrics;
 use crate::snowflake_client::SnowflakeClient;
@@ -68,11 +70,46 @@ struct CliOptions {
         env = "OSPREY_COORDINATOR_SERVICE_NAME"
     )]
     service_name: String,
+    /// After SIGTERM, how long the sync server keeps serving while reporting NOT_SERVING, so
+    /// load balancers and clients stop routing here before connections close.
+    #[arg(
+        long,
+        default_value = "15",
+        env = "OSPREY_COORDINATOR_SHUTDOWN_DRAIN_DELAY_SECS"
+    )]
+    shutdown_drain_delay_secs: u64,
+    /// After the drain delay, how long the sync server waits for in-flight requests. Also bounds
+    /// the bidi server's wait for worker streams to end once the priority queue has closed.
+    #[arg(
+        long,
+        default_value = "15",
+        env = "OSPREY_COORDINATOR_SHUTDOWN_IN_FLIGHT_TIMEOUT_SECS"
+    )]
+    shutdown_in_flight_timeout_secs: u64,
 }
+
+/// How long after SIGTERM workers can still ack actions they were dispatched before the priority
+/// queue closes and ends their bidi streams.
+const WORKER_ACK_HOLD: Duration = Duration::from_secs(30);
+
+/// Extra time the shutdown handler allows the sync server, past its own worst case, before it
+/// closes the queue without it.
+const SYNC_STOP_MARGIN: Duration = Duration::from_secs(5);
 
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
+    // Listen for the exit signal before anything else: a listener created later would miss a
+    // signal sent during startup or the servers' announce delays.
+    let shutdown = CancellationToken::new();
+    tokio::spawn({
+        let shutdown = shutdown.clone();
+        async move {
+            signals::exit_signal().await;
+            tracing::info!("exit signal received; shutting down");
+            shutdown.cancel();
+        }
+    });
     let opts = CliOptions::parse();
 
     tracing::info!("starting Osprey Coordinator");
@@ -92,6 +129,7 @@ async fn main() -> Result<()> {
             priority_queue_sender.clone(),
             priority_queue_receiver.clone(),
             metrics.clone(),
+            shutdown.clone(),
         ));
 
     let is_shutting_down = Arc::new(AtomicBool::new(false));
@@ -152,28 +190,74 @@ async fn main() -> Result<()> {
         "registering coordinator services in etcd"
     );
 
-    let grpc_bidi_stream_service_fut = pigeon::serve(
-        osprey_coordinator_grpc_bidi_stream_service,
-        &bidi_service_name,
-        opts.bidi_stream_port,
-        Duration::from_secs(30),
-    );
-    let sync_action_service_fut = pigeon::serve(
-        osprey_coordinator_sync_action_service,
-        &sync_action_service_name,
-        opts.sync_action_port,
-        Duration::from_secs(60),
+    let drain_delay = Duration::from_secs(opts.shutdown_drain_delay_secs);
+    let in_flight_timeout = Duration::from_secs(opts.shutdown_in_flight_timeout_secs);
+    let sync_shutdown = pigeon::ShutdownConfig {
+        drain_delay,
+        in_flight_timeout,
+    };
+    // Workers find the bidi server through discovery, and a draining sync server still needs
+    // them, so the bidi server stays registered until the priority queue closes. By then the
+    // queue has ended the workers' streams, so it drains no further.
+    let bidi_shutdown = pigeon::ShutdownConfig {
+        drain_delay: Duration::ZERO,
+        in_flight_timeout,
+    };
+    let sync_stops_within = (drain_delay + in_flight_timeout).max(pigeon::DEREGISTER_TIMEOUT);
+    let sync_stop_timeout = sync_stops_within + SYNC_STOP_MARGIN;
+    let worst_case_exit =
+        sync_stops_within.max(WORKER_ACK_HOLD) + in_flight_timeout.max(pigeon::DEREGISTER_TIMEOUT);
+    tracing::info!(
+        ?sync_shutdown,
+        ?bidi_shutdown,
+        ?worst_case_exit,
+        "graceful shutdown timings; preStop plus worst_case_exit must stay under the pod's terminationGracePeriodSeconds"
     );
 
     tracing::info!("starting priority queue metrics worker");
     let _drop_guard =
         spawn_priority_queue_metrics_worker(priority_queue_sender.clone(), metrics.clone());
 
-    shutdown_handler::spawn_shutdown_handler(
+    let sync_stopped = CancellationToken::new();
+    let shutdown_handler = shutdown_handler::spawn_shutdown_handler(
         priority_queue_sender.clone(),
         priority_queue_receiver.clone(),
         is_shutting_down.clone(),
+        shutdown_handler::ShutdownHandlerConfig {
+            shutdown_signal: shutdown.clone().cancelled_owned().boxed(),
+            // Created only once the first signal has arrived, so it waits for a second one.
+            force_signal: signals::exit_signal().boxed(),
+            sync_server_stopped: sync_stopped.clone().cancelled_owned().boxed(),
+            sync_stop_timeout,
+            ack_hold: WORKER_ACK_HOLD,
+        },
     );
+
+    let grpc_bidi_stream_service_fut = pigeon::serve(
+        osprey_coordinator_grpc_bidi_stream_service,
+        &bidi_service_name,
+        opts.bidi_stream_port,
+        Duration::from_secs(30),
+        bidi_shutdown,
+        shutdown.clone().cancelled_owned(),
+        async move {
+            let _ = shutdown_handler.await;
+        },
+    );
+    let sync_action_service_fut = async move {
+        let result = pigeon::serve(
+            osprey_coordinator_sync_action_service,
+            &sync_action_service_name,
+            opts.sync_action_port,
+            Duration::from_secs(60),
+            sync_shutdown,
+            shutdown.cancelled_owned(),
+            future::ready(()),
+        )
+        .await;
+        sync_stopped.cancel();
+        result
+    };
 
     tracing::info!("starting consumer/bidi stream/sync classification rpc");
     let (consumer_result, grpc_bidi_stream_service_result, sync_action_service_result) = join!(

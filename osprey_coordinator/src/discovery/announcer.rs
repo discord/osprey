@@ -172,84 +172,152 @@ async fn announce(
     let mut stop_rx = stop_rx.fuse();
     let mut drain_rx = drain_rx.fuse();
     loop {
-        if refresh {
-            match directory::refresh(client, registration, ttl).await {
-                Ok(()) => {
-                    backoff.succeed();
-                }
-                // If the refresh request fails, we should retry the register, setting
-                // refresh to false.
-                Err(e) => {
-                    warn!("Failure to refresh. error={}", e);
-                    // If we are dealing with a timeout error, we can still try and refresh, we'll just backoff a bit, then attempt to refresh!
-                    // We *only* need to re-register if we encounter a "key not found" error.
-                    if let Ok(err) = e.downcast::<crate::etcd::EtcdError>() {
-                        if matches!(err, crate::etcd::EtcdError::IoError { .. }) {
-                            backoff.sleep().await;
-                            continue;
-                        }
+        let announce_once = async {
+            if refresh {
+                match directory::refresh(client, registration, ttl).await {
+                    Ok(()) => {
+                        backoff.succeed();
                     }
+                    // If the refresh request fails, we should retry the register, setting
+                    // refresh to false.
+                    Err(e) => {
+                        warn!("Failure to refresh. error={}", e);
+                        // If we are dealing with a timeout error, we can still try and refresh, we'll just backoff a bit, then attempt to refresh!
+                        // We *only* need to re-register if we encounter a "key not found" error.
+                        if let Ok(err) = e.downcast::<crate::etcd::EtcdError>() {
+                            if matches!(err, crate::etcd::EtcdError::IoError { .. }) {
+                                backoff.sleep().await;
+                                return Next::Retry;
+                            }
+                        }
 
-                    refresh = false;
-                    continue;
+                        refresh = false;
+                        return Next::Retry;
+                    }
                 }
-            }
-        } else {
-            if !registration.draining {
-                if let Some(timeout) = config.wait_for_free_key_timeout {
-                    debug!(
-                        "Waiting for free key to announce service: {:?}",
-                        registration
-                    );
-                    match directory::wait_for_free_key(client, &registration.key(), timeout).await {
-                        Ok(()) => {
-                            debug!("Free key found for service: {:?}", registration);
-                        }
-                        Err(_) => {
-                            warn!(
-                                "Free key not found within the allotted timeout for service: {:?}",
-                                registration
-                            );
-                            backoff.sleep().await;
-                            continue;
+            } else {
+                if !registration.draining {
+                    if let Some(timeout) = config.wait_for_free_key_timeout {
+                        debug!(
+                            "Waiting for free key to announce service: {:?}",
+                            registration
+                        );
+                        match directory::wait_for_free_key(client, &registration.key(), timeout)
+                            .await
+                        {
+                            Ok(()) => {
+                                debug!("Free key found for service: {:?}", registration);
+                            }
+                            Err(_) => {
+                                warn!(
+                                    "Free key not found within the allotted timeout for service: {:?}",
+                                    registration
+                                );
+                                backoff.sleep().await;
+                                return Next::Retry;
+                            }
                         }
                     }
                 }
-            }
-            debug!("Announcing service: {:?}", registration);
-            match directory::register(client, registration, ttl).await {
-                Ok(()) => {
-                    info!("Announced service: {:?}", registration);
-                    refresh = true;
-                    backoff.succeed();
+                debug!("Announcing service: {:?}", registration);
+                match directory::register(client, registration, ttl).await {
+                    Ok(()) => {
+                        info!("Announced service: {:?}", registration);
+                        refresh = true;
+                        backoff.succeed();
+                    }
+                    Err(e) => {
+                        warn!("Failure to set. error={}", e);
+                        backoff.sleep().await;
+                    }
                 }
-                Err(e) => {
-                    warn!("Failure to set. error={}", e);
-                    backoff.sleep().await;
-                }
             }
+            Next::Wait
+        };
+        // A stop interrupts a register, refresh or backoff that is still in progress.
+        let next = tokio::select! {
+            biased;
+            _ = &mut stop_rx => None,
+            next = announce_once => Some(next),
+        };
+        match next {
+            None => return unregister(client, registration, &mut backoff, ttl).await,
+            Some(Next::Retry) => continue,
+            Some(Next::Wait) => {}
         }
 
         let delay = tokio::time::sleep((ttl / 10) * 4).fuse();
+        // `stop` drops the drain sender as it sends the stop, so check the stop first.
         tokio::select! {
-            _ = delay => {},
-            _ = &mut stop_rx => {
-                debug!("Stopping announce service: {:?}", registration);
-                for attempt in 0..SHUTDOWN_RETRY_ATTEMPTS {
-                    if let Err(e) = directory::unregister(client, registration).await {
-                        error!("Uannounce attempt {}: Failed to unregister. {}", attempt, e);
-                        backoff.sleep().await;
-                    } else {
-                        info!("Unannounced service: {:?}", registration);
-                        return;
-                    }
+            biased;
+            _ = &mut stop_rx => return unregister(client, registration, &mut backoff, ttl).await,
+            drain = &mut drain_rx => {
+                // An error means the sender was dropped, which is not a drain request.
+                if drain.is_ok() {
+                    registration.draining = true;
+                    refresh = false;
+                    debug!("Reanouncing service as draining: {:?}", registration);
                 }
             }
-            _ = &mut drain_rx => {
-                registration.draining = true;
-                refresh = false;
-                debug!("Reanouncing service as draining: {:?}", registration);
-            }
+            _ = delay => {},
         };
+    }
+}
+
+/// What the announce loop does after one register or refresh attempt.
+enum Next {
+    /// Wait before the next attempt.
+    Wait,
+    /// Try again at once.
+    Retry,
+}
+
+/// Removes the registration, giving up after [`SHUTDOWN_RETRY_ATTEMPTS`]: the key then falls
+/// out of discovery when its TTL expires.
+async fn unregister(
+    client: &Client,
+    registration: &ServiceRegistration,
+    backoff: &mut AsyncBackoff,
+    ttl: Duration,
+) {
+    debug!("Stopping announce service: {:?}", registration);
+    for attempt in 0..SHUTDOWN_RETRY_ATTEMPTS {
+        if let Err(e) = directory::unregister(client, registration).await {
+            error!("Uannounce attempt {}: Failed to unregister. {}", attempt, e);
+            if attempt + 1 < SHUTDOWN_RETRY_ATTEMPTS {
+                backoff.sleep().await;
+            }
+        } else {
+            info!("Unannounced service: {:?}", registration);
+            return;
+        }
+    }
+    error!(
+        "Giving up unregistering after {} attempts; the key expires in {:?}: {:?}",
+        SHUTDOWN_RETRY_ATTEMPTS, ttl, registration
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::time::{timeout, Instant};
+
+    #[tokio::test]
+    async fn stop_returns_when_etcd_is_unreachable() {
+        // Nothing listens on port 1, so every etcd request fails. A short TTL keeps the backoff
+        // between unregister attempts short.
+        let client = Arc::new(Client::new(&["http://127.0.0.1:1"]).unwrap());
+        let registration = ServiceRegistration::builder("announcer_test", 1234).build();
+        let announcer = ServiceAnnouncer::builder(registration, client)
+            .with_ttl(Duration::from_secs(2))
+            .start();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let stopping_at = Instant::now();
+        timeout(Duration::from_secs(20), announcer.stop())
+            .await
+            .expect("the announcer gives up unregistering and stops");
+        assert!(stopping_at.elapsed() < Duration::from_secs(10));
     }
 }

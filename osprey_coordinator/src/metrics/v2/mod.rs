@@ -2,6 +2,15 @@ mod counter;
 mod gauge;
 mod histogram;
 mod send;
+
+/// Emitters and the sender are process-wide, so a test that registers either holds this lock.
+/// It only runs those tests one at a time: an emitter registered with `emit_forever` outlives its
+/// test, so a test that reads metrics must skip packets it did not expect.
+#[cfg(test)]
+pub(crate) fn process_metrics_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 #[cfg(test)]
 pub(crate) mod statsd_output;
 
